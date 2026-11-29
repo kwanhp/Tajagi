@@ -7,7 +7,7 @@ final class Settings {
     init() {
         d.register(defaults: [
             "enabled": true, "volume": 0.6, "boostLevel": 0, "keySounds": true, "marginBell": false, "bellColumn": 65,
-            "hangulSound": true, "mouseSounds": true, "scrollSounds": true, "dragSounds": true, "keyFlash": true, "clickRipple": true,
+            "hangulSound": true, "mouseSounds": true, "scrollSounds": true, "dragSounds": true, "keyFlash": true, "clickRipple": true, "muteInCalls": true,
             "theme": "amber", "customAccent": 0xFFC56B,
         ])
     }
@@ -38,8 +38,21 @@ final class Settings {
     }
 }
 
+/// 화상회의 앱(맨 앞에 있을 때 소리를 쉰다)
+private let callApps: Set<String> = [
+    "us.zoom.xos",                                              // Zoom
+    "com.microsoft.teams2", "com.microsoft.teams",              // Microsoft Teams
+    "com.apple.FaceTime",
+    "Cisco-Systems.Spark", "com.webex.meetingmanager",          // Webex
+    "com.skype.skype",
+    "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan",   // Google Meet 앱(크롬 PWA)
+]
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Settings()
+    private var inCallApp = false
+    /// 화상회의 앱이 맨 앞이면 소리만 쉰다(화면 표시는 그대로)
+    private var callMuted: Bool { inCallApp && settings["muteInCalls"] }
     private var audio: AudioOut!
     private let tap = InputTap()
     private var source: InputSourceWatcher!
@@ -76,11 +89,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         source = InputSourceWatcher()
         source.onChange = { [weak self] korean in self?.inputSourceChanged(korean) }
 
+        // 이미 켜져 있던 Caps Lock을 알아 둬야 첫 누름을 '끔'으로 표시한다
+        if CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift) {
+            heldFlags |= CGEventFlags.maskAlphaShift.rawValue
+        }
         tap.handler = { [weak self] e in self?.handle(e) }
         if !CGPreflightListenEventAccess() { CGRequestListenEventAccess() }   // 시스템이 권한 안내를 띄운다
         tap.start()
 
         buildMenu()
+        updateFrontApp(NSWorkspace.shared.frontmostApplication)
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                          object: nil, queue: .main) { [weak self] n in
+            self?.updateFrontApp(n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+        }
         refreshMenu()
         // 권한을 나중에 켰을 때 다시 시도
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -92,6 +114,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 이벤트 → 소리/표시
 
     private func now() -> CFTimeInterval { CACurrentMediaTime() }
+
+    private func updateFrontApp(_ app: NSRunningApplication?) {
+        guard let app, app.processIdentifier != getpid() else { return }   // 메뉴를 열어도 그대로
+        inCallApp = callApps.contains(app.bundleIdentifier ?? "")
+    }
 
     private func handle(_ e: InputTap.Event) {
         switch e {
@@ -114,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case 117, 48, 53, 96...101, 103, 105...111, 113...116, 118...126: break
             default: if !shortcut { column += 1 }
             }
-            if settings["keySounds"] {
+            if settings["keySounds"], !callMuted {
                 var g: Float = Float.random(in: 0.86...1.0)
                 if shortcut { g *= 0.85 }
                 audio.play(sound, gain: g, pan: Float(KeyLayout.position(code) * 0.5))
@@ -125,7 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if settings["keyFlash"] { flash.pulse(heavy: heavy) }
 
         case let .keyUp(code):
-            guard settings["enabled"], settings["keySounds"], ![79, 102, 104].contains(code) else { return }
+            guard settings["enabled"], settings["keySounds"], !callMuted, ![79, 102, 104].contains(code) else { return }
             let up: Sound = code == 49 ? .spaceUp : [36, 76, 51].contains(code) ? .wideUp : .keyUp
             audio.play(up, gain: Float.random(in: 0.8...1.0), pan: Float(KeyLayout.position(code) * 0.5))
 
@@ -150,20 +177,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let down = raw & bit != 0
             let wasDown = heldFlags & bit != 0
             heldFlags = down ? heldFlags | bit : heldFlags & ~bit
-            guard down != wasDown || code == 57, settings["keySounds"] else { return }
+            if code == 57, settings["keyFlash"] {
+                if down != wasDown { flash.showCapsLock(on: down) } else { flash.pulse() }   // 상태가 안 바뀌면(한/영 전환용 짧은 누름) 깜박만
+            } else if down, settings["keyFlash"], code == 56 || code == 60 {
+                flash.pulse()
+            }
+            guard down != wasDown || code == 57, settings["keySounds"], !callMuted else { return }
             let pan = Float(KeyLayout.position(code) * 0.5)
             switch code {
             case 56, 60: audio.play(down ? .wide : .wideUp, gain: 0.9, pan: pan)        // 시프트 = 스테빌라이저 키
             case 57: audio.play(.key, pan: pan)                                         // Caps Lock: 토글마다 한 번
             default: audio.play(down ? .key : .keyUp, gain: 0.85, pan: pan)             // ⌘⌥⌃fn
             }
-            if down, settings["keyFlash"], code == 56 || code == 60 || code == 57 { flash.pulse() }
 
         case let .mouseDown(button, p):
             column = 0
             dragFrom = p; dragAccum = 0
             guard settings["enabled"] else { return }
-            if settings["mouseSounds"] { audio.play(button == 0 ? .typeClick : .typeRight, gain: 0.8, pan: pan(for: p)) }
+            if settings["mouseSounds"], !callMuted { audio.play(button == 0 ? .typeClick : .typeRight, gain: 0.8, pan: pan(for: p)) }
             if settings["clickRipple"] { ripples.show(at: p, color: button == 0 ? settings.theme.accent : settings.theme.alt) }
 
         case let .drag(p):
@@ -171,7 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let from = dragFrom else { dragFrom = p; return }
             dragAccum += hypot(p.x - from.x, p.y - from.y)
             dragFrom = p
-            guard settings["enabled"], settings["dragSounds"], dragAccum >= 30, now() - lastDrag > 0.04 else { return }
+            guard settings["enabled"], settings["dragSounds"], !callMuted, dragAccum >= 30, now() - lastDrag > 0.04 else { return }
             let speed = dragAccum / max(0.04, now() - lastDrag)          // pt/s
             dragAccum = min(dragAccum - 30, 30)
             lastDrag = now()
@@ -179,11 +210,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         case let .mouseUp(_, p):
             dragFrom = nil
-            guard settings["enabled"], settings["mouseSounds"] else { return }
+            guard settings["enabled"], settings["mouseSounds"], !callMuted else { return }
             audio.play(.typeRelease, gain: 0.8, pan: pan(for: p))
 
         case let .scroll(delta, continuous, momentum):
-            guard settings["enabled"], settings["scrollSounds"], delta > 0 else { return }
+            guard settings["enabled"], settings["scrollSounds"], !callMuted, delta > 0 else { return }
             var fire = !continuous
             if continuous {
                 scrollAccum += delta
@@ -205,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func inputSourceChanged(_ korean: Bool) {
         guard settings["enabled"] else { return }
-        if settings["hangulSound"] { audio.play(korean ? .toHangul : .toEnglish) }
+        if settings["hangulSound"], !callMuted { audio.play(korean ? .toHangul : .toEnglish) }
         if settings["keyFlash"] { flash.showMode(korean: korean) }
     }
 
@@ -229,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addToggle("mouseSounds", "클릭 소리 (타자기)")
         addToggle("scrollSounds", "스크롤 틱 (타자기 노브)")
         addToggle("dragSounds", "드래그 소리 (캐리지 랙)")
+        addToggle("muteInCalls", "화상회의 앱에서는 소리 쉬기 (Zoom·Teams·FaceTime 등)")
         menu.addItem(.separator())
         addToggle("keyFlash", "키 입력 표시 (화면 아래 유리 동그라미)")
         let move = NSMenuItem(title: "키 입력 표시 위치 옮기기…", action: #selector(arrangeFlash), keyEquivalent: "")
@@ -405,7 +437,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshMenu() {
         let on = settings["enabled"]
-        enabledItem.title = on ? "Tajagi 소리 켜짐  (⌃⌥M 끄기)" : "Tajagi 소리 꺼짐  (⌃⌥M 켜기)"
+        enabledItem.title = !on ? "Tajagi 소리 꺼짐  (⌃⌥M 켜기)"
+            : callMuted ? "Tajagi 소리 켜짐 · 화상회의 앱이라 쉬는 중" : "Tajagi 소리 켜짐  (⌃⌥M 끄기)"
         enabledItem.state = on ? .on : .off
         for (k, it) in toggleItems { it.state = settings[k] ? .on : .off }
         let tid = settings.themeID

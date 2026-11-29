@@ -65,6 +65,8 @@ final class KeyFlash {
     private var dragging = false
     private var dragStartMouse = NSPoint.zero
     private var dragStartOrigin = NSPoint.zero
+    private var lastClickUp: TimeInterval = 0
+    private var showGen = 0             // 사라지는 중에 다시 나타나면, 끝난 '사라짐'이 창을 내리지 않게
 
     var theme: Theme { didSet { applyTheme() } }
 
@@ -167,10 +169,29 @@ final class KeyFlash {
     private func origin(forCenter p: NSPoint) -> NSPoint { NSPoint(x: p.x - anchor.x, y: p.y - anchor.y) }
     private var centerOnScreen: NSPoint { NSPoint(x: panel.frame.minX + anchor.x, y: panel.frame.minY + anchor.y) }
 
-    private func place() {
+    /// 지금 타자 치는 화면: 맨 앞 앱의 맨 앞 창이 있는 화면. 모르면 마우스가 있는 화면.
+    /// 창 위치(kCGWindowBounds)는 화면 기록 권한 없이도 읽힌다.
+    private func typingScreen() -> NSScreen {
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
-        let vf = screen.visibleFrame
+        let byMouse = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return byMouse }
+        for w in list {   // 앞에 있는 창부터
+            guard (w[kCGWindowOwnerPID as String] as? pid_t) == app.processIdentifier,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b), r.width > 80, r.height > 60 else { continue }
+            let primaryH = NSScreen.screens.first?.frame.height ?? 0
+            let c = NSPoint(x: r.midX, y: primaryH - r.midY)      // CG(왼쪽 위 원점) → AppKit(왼쪽 아래 원점)
+            return NSScreen.screens.first { $0.frame.contains(c) } ?? byMouse
+        }
+        // 창 목록이 막혀 있으면(화면 기록 권한 없음) macOS가 지금 키 입력을 받는 화면으로 보는 곳
+        return NSScreen.main ?? byMouse
+    }
+
+    private func place() {
+        let vf = typingScreen().visibleFrame
         panel.setFrameOrigin(origin(forCenter: clamp(savedCenter(in: vf) ?? defaultCenter(in: vf), to: vf)))
     }
 
@@ -180,7 +201,7 @@ final class KeyFlash {
         let vf = screen.visibleFrame
         let p = clamp(c, to: vf)
         if p != c {
-            NSAnimationContext.runAnimationGroup { $0.duration = 0.2; panel.animator().setFrameOrigin(origin(forCenter: p)) }
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.2; panel.animator().setFrame(NSRect(origin: origin(forCenter: p), size: size), display: true) }
         }
         UserDefaults.standard.set([Double((p.x - vf.minX) / vf.width), Double((p.y - vf.minY) / vf.height)], forKey: posKey)
     }
@@ -195,7 +216,7 @@ final class KeyFlash {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.4
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
-                panel.animator().setFrameOrigin(o)
+                panel.animator().setFrame(NSRect(origin: o, size: size), display: true)
             }
         } else {
             panel.setFrameOrigin(o)
@@ -206,6 +227,7 @@ final class KeyFlash {
 
     private func appear() {
         hideWork?.cancel()
+        showGen += 1
         if panel.alphaValue < 1 || !panel.isVisible {
             let fresh = !panel.isVisible || panel.alphaValue == 0
             if fresh { place() }
@@ -226,9 +248,10 @@ final class KeyFlash {
     }
 
     private func hide() {
+        let gen = showGen
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.35; panel.animator().alphaValue = 0 },
                                              completionHandler: { [weak self] in
-            guard let self, self.panel.alphaValue == 0 else { return }
+            guard let self, gen == self.showGen else { return }
             self.panel.orderOut(nil)
             self.stopTracking()
             self.arranging = false
@@ -284,7 +307,12 @@ final class KeyFlash {
     }
 
     private func mouseDown(_ e: NSEvent) {
-        if e.clickCount >= 2 { resetPosition(); return }
+        // 두 번 클릭: macOS 클릭 수에 기대지 않고 직접 잰다(앱이 뒤에 있으면 clickCount가 1로만 올 때가 있다)
+        if e.clickCount >= 2 || ProcessInfo.processInfo.systemUptime - lastClickUp < NSEvent.doubleClickInterval {
+            lastClickUp = 0
+            resetPosition()
+            return
+        }
         dragging = true
         hideWork?.cancel()
         dragStartMouse = NSEvent.mouseLocation
@@ -303,7 +331,8 @@ final class KeyFlash {
         guard dragging else { return }
         dragging = false
         settle(from: 1.08)
-        if panel.frame.origin != dragStartOrigin { savePosition() }
+        let moved = hypot(panel.frame.minX - dragStartOrigin.x, panel.frame.minY - dragStartOrigin.y)
+        if moved > 2 { savePosition(); lastClickUp = 0 } else { lastClickUp = ProcessInfo.processInfo.systemUptime }
         if !hovering { scheduleHide(after: 1.4) }
     }
 
@@ -363,19 +392,28 @@ final class KeyFlash {
 
     /// 한/영 전환 표시: 동그라미가 캡슐로 늘어나며 이름을 보여 준다
     func showMode(korean: Bool) {
+        showBadge(korean ? "한국어" : "ABC", color: korean ? theme.hangul : theme.english)
+    }
+
+    /// Caps Lock 표시: 켜지면 색 원, 꺼지면 속이 빈 회색 원
+    func showCapsLock(on: Bool) {
+        showBadge(on ? "Caps Lock" : "Caps Lock 끔", color: on ? theme.alt : .secondaryLabelColor, hollow: !on)
+    }
+
+    /// 동그라미가 캡슐로 늘어나며 이름을 잠깐 보여 준다
+    private func showBadge(_ name: String, color: NSColor, hollow: Bool = false) {
         modeWork?.cancel()
         modeGen += 1
         let gen = modeGen
         showingMode = true
-        let color = korean ? theme.hangul : theme.english
-        text.stringValue = korean ? "한국어" : "ABC"
+        text.stringValue = name
         text.sizeToFit()
         let tw = ceil(text.frame.width)
         let w = 16 + dotD + 10 + tw + 22
         text.frame.origin = NSPoint(x: 16 + dotD + 10, y: (H - text.frame.height) / 2)
 
         appear()
-        morph(to: w, dotX: 16 + dotD / 2, dotColor: color, textAlpha: 1)
+        morph(to: w, dotX: 16 + dotD / 2, dotColor: color, textAlpha: 1, hollow: hollow)
         pulse(heavy: true, color: color)
         hideWork?.cancel()
 
@@ -389,7 +427,7 @@ final class KeyFlash {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: back)
     }
 
-    private func morph(to w: CGFloat, dotX: CGFloat, dotColor: NSColor, textAlpha: CGFloat) {
+    private func morph(to w: CGFloat, dotX: CGFloat, dotColor: NSColor, textAlpha: CGFloat, hollow: Bool = false) {
         let dur: CFTimeInterval = 0.42
         let tf = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.2, 1)
         NSAnimationContext.runAnimationGroup { ctx in
@@ -406,7 +444,9 @@ final class KeyFlash {
         CATransaction.setAnimationDuration(dur)
         CATransaction.setAnimationTimingFunction(tf)
         dot.position = CGPoint(x: dotX, y: H / 2)
-        dot.backgroundColor = dotColor.cgColor
+        dot.backgroundColor = hollow ? NSColor.clear.cgColor : dotColor.cgColor
+        dot.borderColor = dotColor.cgColor
+        dot.borderWidth = hollow ? 2.5 : 0
         wash.frame = CGRect(x: 0, y: 0, width: w, height: H)
         CATransaction.commit()
     }
