@@ -1,0 +1,413 @@
+import AppKit
+import QuartzCore
+
+/// macOS의 리퀴드 글래스(NSGlassEffectView, macOS 26+)를 쓰고, 없으면 HUD 반투명 재질로 대신한다.
+/// 빌드 SDK에 클래스가 없어도 되도록 런타임에 찾아서 만든다.
+private func makeGlass(cornerRadius r: CGFloat, content: NSView) -> NSView {
+    if let cls = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+        let g = cls.init(frame: .zero)
+        g.setValue(r, forKey: "cornerRadius")
+        g.setValue(content, forKey: "contentView")
+        return g
+    }
+    let v = NSVisualEffectView()
+    v.material = .hudWindow
+    v.blendingMode = .behindWindow
+    v.state = .active
+    v.wantsLayer = true
+    v.layer!.cornerRadius = r
+    v.layer!.masksToBounds = true
+    v.layer!.borderWidth = 0.5
+    v.layer!.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+    content.frame = v.bounds
+    content.autoresizingMask = [.width, .height]
+    v.addSubview(content)
+    return v
+}
+
+/// 창 바탕 뷰: 마우스로 끌기, 두 번 클릭하면 원래 자리
+private final class GrabView: NSView {
+    var onDown: ((NSEvent) -> Void)?
+    var onDrag: (() -> Void)?
+    var onUp: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with e: NSEvent) { onDown?(e) }
+    override func mouseDragged(with e: NSEvent) { onDrag?() }
+    override func mouseUp(with e: NSEvent) { onUp?() }
+}
+
+/// 화면 아래 가운데의 작은 유리 동그라미. 키를 치면 살짝 눌리며 가운데 점이 톡 튄다. 어떤 키인지는 절대 표시하지 않는다.
+/// 한/영 전환 때는 캡슐로 늘어나 '한국어' / 'ABC'를 잠깐 보여 주고 다시 동그라미로 돌아간다.
+/// 평소에는 클릭이 그대로 통과하고, 유리 위에 마우스가 올라와 있을 때만 잡아서 옮길 수 있다.
+final class KeyFlash {
+    private let H: CGFloat = 56                                  // 동그라미 지름 = 캡슐 높이
+    private let size = CGSize(width: 300, height: 130)
+    private var anchor: CGPoint { CGPoint(x: size.width / 2, y: 52) }   // 창 안에서 동그라미 중심
+    private let posKey = "keyFlashPosition"                      // [가로 비율, 세로 비율] (화면 visibleFrame 기준)
+    private let dotD: CGFloat = 24
+
+    private let panel: NSPanel
+    private let root: GrabView
+    private let box = NSView()          // 유리 모양(동그라미 ↔ 캡슐)
+    private let content = NSView()
+    private let wash = CALayer()        // 누를 때 유리 안에 잠깐 스미는 색
+    private let dot = CALayer()
+    private let text = NSTextField(labelWithString: "")
+    private let hintBox = NSView()
+
+    private var hideWork: DispatchWorkItem?
+    private var modeWork: DispatchWorkItem?
+    private var modeGen = 0
+    private var showingMode = false
+    private var tracker: Timer?
+    private var hovering = false
+    private var arranging = false
+    private var dragging = false
+    private var dragStartMouse = NSPoint.zero
+    private var dragStartOrigin = NSPoint.zero
+
+    var theme: Theme { didSet { applyTheme() } }
+
+    init(theme: Theme) {
+        self.theme = theme
+        panel = makeOverlayPanel(size: size)
+        root = GrabView(frame: NSRect(origin: .zero, size: size))
+        root.wantsLayer = true
+        panel.contentView = root
+        panel.becomesKeyOnlyIfNeeded = true
+
+        content.wantsLayer = true
+        content.layer!.cornerRadius = H / 2
+        content.layer!.masksToBounds = true
+        wash.opacity = 0
+        content.layer!.addSublayer(wash)
+        dot.bounds = CGRect(x: 0, y: 0, width: dotD, height: dotD)
+        dot.cornerRadius = dotD / 2
+        dot.position = CGPoint(x: H / 2, y: H / 2)
+        content.layer!.addSublayer(dot)
+        text.font = .systemFont(ofSize: 15, weight: .semibold)
+        text.textColor = .labelColor
+        text.alignment = .left
+        text.alphaValue = 0
+        content.addSubview(text)
+
+        let glass = makeGlass(cornerRadius: H / 2, content: content)
+        box.wantsLayer = true
+        box.layer!.shadowColor = NSColor.black.cgColor
+        box.layer!.shadowOpacity = 0.18
+        box.layer!.shadowRadius = 11
+        box.layer!.shadowOffset = CGSize(width: 0, height: -3)
+        box.frame = boxFrame(width: H)
+        glass.frame = box.bounds
+        glass.autoresizingMask = [.width, .height]
+        box.addSubview(glass)
+        root.addSubview(box)
+        wash.frame = CGRect(x: 0, y: 0, width: H, height: H)
+
+        // 안내: 위치 옮기기 메뉴를 눌렀거나 마우스를 올렸을 때만
+        let hintContent = NSView()
+        let hint = NSTextField(labelWithString: "드래그해서 이동 · 더블클릭하면 원래 자리")
+        hint.font = .systemFont(ofSize: 11, weight: .medium)
+        hint.textColor = .secondaryLabelColor
+        hint.sizeToFit()
+        let hw = hint.frame.width + 24, hh: CGFloat = 24
+        hint.frame.origin = NSPoint(x: 12, y: (hh - hint.frame.height) / 2)
+        hintContent.addSubview(hint)
+        let hintGlass = makeGlass(cornerRadius: hh / 2, content: hintContent)
+        hintBox.frame = NSRect(x: (size.width - hw) / 2, y: anchor.y + H / 2 + 12, width: hw, height: hh)
+        hintGlass.frame = hintBox.bounds
+        hintGlass.autoresizingMask = [.width, .height]
+        hintBox.addSubview(hintGlass)
+        hintBox.alphaValue = 0
+        root.addSubview(hintBox)
+
+        root.onDown = { [weak self] e in self?.mouseDown(e) }
+        root.onDrag = { [weak self] in self?.mouseDragged() }
+        root.onUp = { [weak self] in self?.mouseUp() }
+
+        panel.alphaValue = 0
+        applyTheme()
+    }
+
+    private func applyTheme() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if !showingMode { dot.backgroundColor = theme.accent.cgColor}
+        wash.backgroundColor = theme.accent.cgColor
+        CATransaction.commit()
+    }
+
+    private func boxFrame(width w: CGFloat) -> NSRect {
+        NSRect(x: anchor.x - w / 2, y: anchor.y - H / 2, width: w, height: H)
+    }
+
+    /// 누름·들림 효과: 동그라미 중심을 기준으로 유리 전체를 키우고 줄인다
+    private func scaleTransform(_ s: CGFloat) -> CATransform3D {
+        guard let l = root.layer else { return CATransform3DIdentity }
+        let ap = CGPoint(x: l.anchorPoint.x * l.bounds.width, y: l.anchorPoint.y * l.bounds.height)
+        let dx = anchor.x - ap.x, dy = anchor.y - ap.y
+        var t = CATransform3DMakeTranslation(dx, dy, 0)
+        t = CATransform3DScale(t, s, s, 1)
+        return CATransform3DTranslate(t, -dx, -dy, 0)
+    }
+
+    // MARK: 위치
+
+    private func defaultCenter(in vf: NSRect) -> NSPoint { NSPoint(x: vf.midX, y: vf.minY + 64) }
+
+    private func savedCenter(in vf: NSRect) -> NSPoint? {
+        guard let a = UserDefaults.standard.array(forKey: posKey) as? [Double], a.count == 2 else { return nil }
+        return NSPoint(x: vf.minX + CGFloat(a[0]) * vf.width, y: vf.minY + CGFloat(a[1]) * vf.height)
+    }
+
+    private func clamp(_ p: NSPoint, to vf: NSRect) -> NSPoint {
+        let mx: CGFloat = 85, my = H / 2 + 6    // 캡슐로 늘어나도 화면 밖으로 안 나가게
+        return NSPoint(x: min(max(p.x, vf.minX + mx), vf.maxX - mx), y: min(max(p.y, vf.minY + my), vf.maxY - my))
+    }
+
+    private func origin(forCenter p: NSPoint) -> NSPoint { NSPoint(x: p.x - anchor.x, y: p.y - anchor.y) }
+    private var centerOnScreen: NSPoint { NSPoint(x: panel.frame.minX + anchor.x, y: panel.frame.minY + anchor.y) }
+
+    private func place() {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let vf = screen.visibleFrame
+        panel.setFrameOrigin(origin(forCenter: clamp(savedCenter(in: vf) ?? defaultCenter(in: vf), to: vf)))
+    }
+
+    private func savePosition() {
+        let c = centerOnScreen
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main else { return }
+        let vf = screen.visibleFrame
+        let p = clamp(c, to: vf)
+        if p != c {
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.2; panel.animator().setFrameOrigin(origin(forCenter: p)) }
+        }
+        UserDefaults.standard.set([Double((p.x - vf.minX) / vf.width), Double((p.y - vf.minY) / vf.height)], forKey: posKey)
+    }
+
+    /// 원래 자리(화면 아래 가운데)로
+    func resetPosition() {
+        UserDefaults.standard.removeObject(forKey: posKey)
+        let c = centerOnScreen
+        let screen = NSScreen.screens.first { $0.frame.contains(c) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let o = origin(forCenter: defaultCenter(in: screen.visibleFrame))
+        if panel.isVisible {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.4
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+                panel.animator().setFrameOrigin(o)
+            }
+        } else {
+            panel.setFrameOrigin(o)
+        }
+    }
+
+    // MARK: 보이기 / 숨기기
+
+    private func appear() {
+        hideWork?.cancel()
+        if panel.alphaValue < 1 || !panel.isVisible {
+            let fresh = !panel.isVisible || panel.alphaValue == 0
+            if fresh { place() }
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.12; panel.animator().alphaValue = 1 }
+            if fresh { settle(from: 0.88) }
+            startTracking()
+        }
+        scheduleHide(after: arranging ? 6 : 1.4)
+    }
+
+    private func scheduleHide(after t: TimeInterval) {
+        hideWork?.cancel()
+        guard !hovering, !dragging else { return }
+        let w = DispatchWorkItem { [weak self] in self?.hide() }
+        hideWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: w)
+    }
+
+    private func hide() {
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.35; panel.animator().alphaValue = 0 },
+                                             completionHandler: { [weak self] in
+            guard let self, self.panel.alphaValue == 0 else { return }
+            self.panel.orderOut(nil)
+            self.stopTracking()
+            self.arranging = false
+            self.setHint(false)
+        })
+    }
+
+    /// 메뉴에서 '키캡 위치 옮기기': 잠시 띄워 두고 끌어서 옮기게 한다
+    func arrange() {
+        arranging = true
+        appear()
+        setHint(true)
+        pulse(heavy: true)
+    }
+
+    // MARK: 마우스 — 유리 모양 위에서만 잡는다
+
+    private func startTracking() {
+        guard tracker == nil else { return }
+        let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.track() }
+        RunLoop.main.add(t, forMode: .common)
+        tracker = t
+    }
+
+    private func stopTracking() {
+        tracker?.invalidate(); tracker = nil
+        panel.ignoresMouseEvents = true
+        hovering = false
+    }
+
+    private func track() {
+        guard !dragging else { return }
+        let m = NSEvent.mouseLocation
+        let r = box.frame.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY).insetBy(dx: -2, dy: -2)
+        let inside = panel.alphaValue > 0.3 && r.contains(m)
+        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
+        guard inside != hovering else { return }
+        hovering = inside
+        if inside {
+            hideWork?.cancel()
+            if panel.alphaValue < 1 {
+                NSAnimationContext.runAnimationGroup { $0.duration = 0.12; panel.animator().alphaValue = 1 }
+            }
+            setHint(true)
+        } else {
+            if !arranging { setHint(false) }
+            scheduleHide(after: arranging ? 2.5 : 1.0)
+        }
+    }
+
+    private func setHint(_ on: Bool) {
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.2; hintBox.animator().alphaValue = on ? 1 : 0 }
+    }
+
+    private func mouseDown(_ e: NSEvent) {
+        if e.clickCount >= 2 { resetPosition(); return }
+        dragging = true
+        hideWork?.cancel()
+        dragStartMouse = NSEvent.mouseLocation
+        dragStartOrigin = panel.frame.origin
+        animateScale(to: 1.08, duration: 0.16)
+    }
+
+    private func mouseDragged() {
+        guard dragging else { return }
+        let m = NSEvent.mouseLocation
+        panel.setFrameOrigin(NSPoint(x: dragStartOrigin.x + m.x - dragStartMouse.x,
+                                     y: dragStartOrigin.y + m.y - dragStartMouse.y))
+    }
+
+    private func mouseUp() {
+        guard dragging else { return }
+        dragging = false
+        settle(from: 1.08)
+        if panel.frame.origin != dragStartOrigin { savePosition() }
+        if !hovering { scheduleHide(after: 1.4) }
+    }
+
+    private func animateScale(to s: CGFloat, duration: CFTimeInterval) {
+        guard let l = root.layer else { return }
+        let a = CABasicAnimation(keyPath: "sublayerTransform")
+        a.fromValue = l.presentation()?.sublayerTransform ?? l.sublayerTransform
+        a.toValue = scaleTransform(s)
+        a.duration = duration
+        a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        l.sublayerTransform = scaleTransform(s)
+        l.add(a, forKey: "scale")
+    }
+
+    /// 탄력 있게 원래 크기로 돌아온다(살짝만 출렁)
+    private func settle(from s: CGFloat) {
+        guard let l = root.layer else { return }
+        let a = CASpringAnimation(keyPath: "sublayerTransform")
+        a.fromValue = scaleTransform(s)
+        a.toValue = CATransform3DIdentity
+        a.mass = 0.6
+        a.stiffness = 380
+        a.damping = 19
+        a.duration = a.settlingDuration
+        l.sublayerTransform = CATransform3DIdentity
+        l.add(a, forKey: "scale")
+    }
+
+    // MARK: 키 입력
+
+    /// 키 하나 — heavy는 리턴/스페이스처럼 큰 키
+    func pulse(heavy: Bool = false, color: NSColor? = nil) {
+        appear()
+        guard !dragging else { return }
+        let color = color ?? theme.accent
+        settle(from: heavy ? 0.92 : 0.95)
+
+        let pop = CASpringAnimation(keyPath: "transform.scale")
+        pop.fromValue = heavy ? 1.35 : 1.2
+        pop.toValue = 1
+        pop.mass = 0.5
+        pop.stiffness = 300
+        pop.damping = 16
+        pop.duration = pop.settlingDuration
+        dot.add(pop, forKey: "pop")
+
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        wash.backgroundColor = color.cgColor
+        CATransaction.commit()
+        let w = CABasicAnimation(keyPath: "opacity")
+        w.fromValue = heavy ? 0.28 : 0.18
+        w.toValue = 0
+        w.duration = heavy ? 0.5 : 0.32
+        w.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        wash.add(w, forKey: "wash")
+    }
+
+    /// 한/영 전환 표시: 동그라미가 캡슐로 늘어나며 이름을 보여 준다
+    func showMode(korean: Bool) {
+        modeWork?.cancel()
+        modeGen += 1
+        let gen = modeGen
+        showingMode = true
+        let color = korean ? theme.hangul : theme.english
+        text.stringValue = korean ? "한국어" : "ABC"
+        text.sizeToFit()
+        let tw = ceil(text.frame.width)
+        let w = 16 + dotD + 10 + tw + 22
+        text.frame.origin = NSPoint(x: 16 + dotD + 10, y: (H - text.frame.height) / 2)
+
+        appear()
+        morph(to: w, dotX: 16 + dotD / 2, dotColor: color, textAlpha: 1)
+        pulse(heavy: true, color: color)
+        hideWork?.cancel()
+
+        let back = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.modeGen else { return }
+            self.showingMode = false
+            self.morph(to: self.H, dotX: self.H / 2, dotColor: self.theme.accent, textAlpha: 0)
+            self.scheduleHide(after: 1.2)
+        }
+        modeWork = back
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: back)
+    }
+
+    private func morph(to w: CGFloat, dotX: CGFloat, dotColor: NSColor, textAlpha: CGFloat) {
+        let dur: CFTimeInterval = 0.42
+        let tf = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.2, 1)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = dur
+            ctx.timingFunction = tf
+            ctx.allowsImplicitAnimation = true
+            box.animator().frame = boxFrame(width: w)
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = textAlpha > 0 ? 0.25 : 0.12
+            text.animator().alphaValue = textAlpha
+        }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(dur)
+        CATransaction.setAnimationTimingFunction(tf)
+        dot.position = CGPoint(x: dotX, y: H / 2)
+        dot.backgroundColor = dotColor.cgColor
+        wash.frame = CGRect(x: 0, y: 0, width: w, height: H)
+        CATransaction.commit()
+    }
+}

@@ -230,7 +230,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addToggle("scrollSounds", "스크롤 틱 (타자기 노브)")
         addToggle("dragSounds", "드래그 소리 (캐리지 랙)")
         menu.addItem(.separator())
-        addToggle("keyFlash", "키 입력 표시 (화면 아래 키캡)")
+        addToggle("keyFlash", "키 입력 표시 (화면 아래 유리 동그라미)")
+        let move = NSMenuItem(title: "키 입력 표시 위치 옮기기…", action: #selector(arrangeFlash), keyEquivalent: "")
+        move.target = self
+        menu.addItem(move)
+        let reset = NSMenuItem(title: "키 입력 표시 원래 자리로", action: #selector(resetFlash), keyEquivalent: "")
+        reset.target = self
+        menu.addItem(reset)
         addToggle("clickRipple", "클릭 물결")
         menu.addItem(themeMenuItem())
         menu.addItem(.separator())
@@ -310,6 +316,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ripples.show(at: p, color: t.accent)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in self?.ripples.show(at: p, color: t.alt) }
     }
+
+    @objc private func arrangeFlash() { flash.arrange() }
+    @objc private func resetFlash() { flash.arrange(); flash.resetPosition() }
 
     @objc private func pickTheme(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
