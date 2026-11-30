@@ -66,6 +66,7 @@ final class KeyFlash {
     private var dragStartMouse = NSPoint.zero
     private var dragStartOrigin = NSPoint.zero
     private var lastClickUp: TimeInterval = 0
+    private var morphTimer: Timer?
     private var showGen = 0             // 사라지는 중에 다시 나타나면, 끝난 '사라짐'이 창을 내리지 않게
 
     var theme: Theme { didSet { applyTheme() } }
@@ -427,27 +428,43 @@ final class KeyFlash {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: back)
     }
 
+    /// 동그라미 ↔ 캡슐. 뷰 프레임 애니메이션(animator)은 연결된 모니터에 따라 중간에 멈출 때가 있어서,
+    /// 타이머로 한 프레임씩 직접 그린다. 살짝만 출렁이는 스프링(감쇠비 0.8).
     private func morph(to w: CGFloat, dotX: CGFloat, dotColor: NSColor, textAlpha: CGFloat, hollow: Bool = false) {
-        let dur: CFTimeInterval = 0.42
-        let tf = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.2, 1)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = dur
-            ctx.timingFunction = tf
-            ctx.allowsImplicitAnimation = true
-            box.animator().frame = boxFrame(width: w)
+        morphTimer?.invalidate()
+        let fromW = box.frame.width, fromDot = dot.position.x, fromA = text.alphaValue
+        let start = CACurrentMediaTime()
+        let dur = 0.45, fade = textAlpha > 0 ? 0.22 : 0.12, fadeDelay = textAlpha > 0 ? 0.08 : 0
+        let zeta = 0.8, w0 = 14.0, wd = w0 * (1 - zeta * zeta).squareRoot()
+        func spring(_ t: Double) -> CGFloat {
+            CGFloat(1 - exp(-zeta * w0 * t) * (cos(wd * t) + zeta * w0 / wd * sin(wd * t)))
         }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = textAlpha > 0 ? 0.25 : 0.12
-            text.animator().alphaValue = textAlpha
-        }
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(dur)
-        CATransaction.setAnimationTimingFunction(tf)
-        dot.position = CGPoint(x: dotX, y: H / 2)
+        CATransaction.begin(); CATransaction.setAnimationDuration(0.2)
         dot.backgroundColor = hollow ? NSColor.clear.cgColor : dotColor.cgColor
         dot.borderColor = dotColor.cgColor
         dot.borderWidth = hollow ? 2.5 : 0
-        wash.frame = CGRect(x: 0, y: 0, width: w, height: H)
         CATransaction.commit()
+
+        let step = { [weak self] (done: Bool) in
+            guard let self else { return }
+            let t = CACurrentMediaTime() - start
+            let p = done ? 1 : spring(t)
+            let cw = max(self.H, fromW + (w - fromW) * p)
+            self.box.frame = self.boxFrame(width: cw)
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            self.dot.position = CGPoint(x: fromDot + (dotX - fromDot) * p, y: self.H / 2)
+            self.wash.frame = CGRect(x: 0, y: 0, width: cw, height: self.H)
+            CATransaction.commit()
+            let ap = done ? 1 : CGFloat(min(1, max(0, (t - fadeDelay) / fade)))
+            self.text.alphaValue = fromA + (textAlpha - fromA) * ap
+        }
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] tm in
+            let finished = CACurrentMediaTime() - start >= dur
+            step(finished)
+            if finished { tm.invalidate(); if self?.morphTimer === tm { self?.morphTimer = nil } }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        morphTimer = timer
+        step(false)
     }
 }
