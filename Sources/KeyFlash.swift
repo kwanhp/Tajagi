@@ -170,11 +170,32 @@ final class KeyFlash {
     private func origin(forCenter p: NSPoint) -> NSPoint { NSPoint(x: p.x - anchor.x, y: p.y - anchor.y) }
     private var centerOnScreen: NSPoint { NSPoint(x: panel.frame.minX + anchor.x, y: panel.frame.minY + anchor.y) }
 
-    /// 지금 타자 치는 화면: 맨 앞 앱의 맨 앞 창이 있는 화면. 모르면 마우스가 있는 화면.
-    /// 창 위치(kCGWindowBounds)는 화면 기록 권한 없이도 읽힌다.
+    /// 맨 앞 앱의 키 입력 창 가운데(AppKit 좌표). 손쉬운 사용 권한이 켜져 있을 때만 읽힌다.
+    private func focusedWindowCenter() -> NSPoint? {
+        guard AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != getpid() else { return nil }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.1)          // 멈춘 앱 때문에 기다리지 않게
+        var win: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(ax, kAXFocusedWindowAttribute as CFString, &win) == .success,
+              let w = win, CFGetTypeID(w) == AXUIElementGetTypeID() else { return nil }
+        var pv: CFTypeRef?, sv: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(w as! AXUIElement, kAXPositionAttribute as CFString, &pv) == .success,
+              AXUIElementCopyAttributeValue(w as! AXUIElement, kAXSizeAttribute as CFString, &sv) == .success else { return nil }
+        var pos = CGPoint.zero, sz = CGSize.zero
+        guard AXValueGetValue(pv as! AXValue, .cgPoint, &pos), AXValueGetValue(sv as! AXValue, .cgSize, &sz) else { return nil }
+        let primaryH = NSScreen.screens.first?.frame.height ?? 0
+        return NSPoint(x: pos.x + sz.width / 2, y: primaryH - pos.y - sz.height / 2)   // 왼쪽 위 원점 → 왼쪽 아래 원점
+    }
+
+    /// 지금 타자 치는 모니터.
+    /// 1) 손쉬운 사용 권한이 있으면 키 입력 창이 있는 모니터
+    /// 2) 창 목록(화면 기록 권한이 없으면 다른 앱 창이 거의 안 나온다)
+    /// 3) macOS가 키 입력을 받는 화면으로 보는 곳(NSScreen.main), 4) 마우스가 있는 모니터
     private func typingScreen() -> NSScreen {
         let mouse = NSEvent.mouseLocation
         let byMouse = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+        if let c = focusedWindowCenter(), let s = NSScreen.screens.first(where: { $0.frame.contains(c) }) { return s }
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return byMouse }
