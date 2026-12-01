@@ -5,6 +5,8 @@
 
 녹음 파일 없이 모든 소리를 코드로 합성한다(`Sources/SoundBank.swift`, `Sources/Synth.swift`). 그래서 앱이 200 KB도 안 된다.
 
+연구하다 짜증 날 때 키보드에서 소리라도 나면 좀 재미있지 않을까 해서 만든 개인 취미 프로젝트다. 무료이고 돈 받을 생각으로 만든 앱이 아니다.
+
 ## 소리
 
 - **키보드:** 묵직한 기계식 키보드(PBT 키캡 + 흡음 케이스 느낌)
@@ -123,6 +125,7 @@ cd Tajagi
 
 **Tajagi** ("typewriter" in Korean) is a tiny macOS menu bar app that plays a deep, thocky mechanical-keyboard sound when you type and vintage typewriter sounds when you click, scroll or drag. It also plays a small chime when you switch between Korean and English input.
 All sounds are synthesized in code; there are no audio samples.
+It's a personal hobby project, started by a grad student who thought research might be a little less annoying if the keyboard at least made a nice sound. Free, not a commercial app.
 Install from [Releases](../../releases) (unsigned: use *Open Anyway* in Privacy & Security, or `xattr -dr com.apple.quarantine`), or build with `./build.sh`.
 Keyboard sounds need **Input Monitoring** permission. Events are listen-only, and nothing is stored or sent anywhere.
 MIT licensed.
