@@ -7,7 +7,7 @@ final class Settings {
     init() {
         d.register(defaults: [
             "enabled": true, "volume": 0.6, "boostLevel": 0, "keySounds": true, "marginBell": false, "bellColumn": 65,
-            "hangulSound": true, "mouseSounds": true, "scrollSounds": true, "dragSounds": true, "keyFlash": true, "clickRipple": true, "muteInCalls": true,
+            "hangulSound": true, "mouseSounds": true, "scrollSounds": true, "dragSounds": true, "keyFlash": true, "clickRipple": true, "muteInCalls": true, "typingSpeed": true,
             "theme": "amber", "customAccent": 0xFFC56B,
         ])
     }
@@ -134,11 +134,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let shortcut = flags.contains(.maskCommand) || flags.contains(.maskControl)
             var sound = Sound.key
             var heavy = false
+            var typed = !shortcut          // 글자를 치는 키인지(타자 속도에 셈)
             switch code {
             case 36, 76: sound = .wide; heavy = true; column = 0
             case 49: sound = .space; heavy = true; column += 1
-            case 51: sound = .wide; column = max(0, column - 1)
-            case 117, 48, 53, 96...101, 103, 105...111, 113...116, 118...126: break
+            case 51: sound = .wide; column = max(0, column - 1); typed = false
+            case 117, 48, 53, 96...101, 103, 105...111, 113...116, 118...126: typed = false
             default: if !shortcut { column += 1 }
             }
             if settings["keySounds"], !callMuted {
@@ -149,7 +150,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in self?.audio.play(.bell, gain: 0.9, pan: 0.45) }
                 }
             }
-            if settings["keyFlash"] { flash.pulse(heavy: heavy) }
+            if settings["keyFlash"] {
+                flash.pulse(heavy: heavy)
+                if typed, settings["typingSpeed"] { flash.countKey() }
+            }
 
         case let .keyUp(code):
             guard settings["enabled"], settings["keySounds"], !callMuted, ![79, 102, 104].contains(code) else { return }
@@ -263,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addToggle("muteInCalls", "화상회의 앱에서는 소리 쉬기 (Zoom·Teams·FaceTime 등)")
         menu.addItem(.separator())
         addToggle("keyFlash", "키 입력 표시 (화면 아래 유리 동그라미)")
+        addToggle("typingSpeed", "  └ 이어 치면 타자 속도 (타/분)")
         let move = NSMenuItem(title: "키 입력 표시 위치 옮기기…", action: #selector(arrangeFlash), keyEquivalent: "")
         move.target = self
         menu.addItem(move)

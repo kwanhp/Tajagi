@@ -69,6 +69,13 @@ final class KeyFlash {
     private var morphTimer: Timer?
     private var showGen = 0             // 사라지는 중에 다시 나타나면, 끝난 '사라짐'이 창을 내리지 않게
 
+    // 타자 속도(타/분): 잠깐 쉬기 전까지 이어 친 키들로 잰다
+    private var keyTimes: [TimeInterval] = []
+    private var speedShown = false      // 캡슐에 속도가 떠 있는지
+    private var lastKpm = 0
+    private var lastSpeedDraw: TimeInterval = 0
+    private var speedWork: DispatchWorkItem?
+
     var theme: Theme { didSet { applyTheme() } }
 
     init(theme: Theme) {
@@ -276,6 +283,7 @@ final class KeyFlash {
             guard let self, gen == self.showGen else { return }
             self.panel.orderOut(nil)
             self.stopTracking()
+            self.resetToCircle()
             self.arranging = false
             self.setHint(false)
         })
@@ -428,7 +436,8 @@ final class KeyFlash {
         modeGen += 1
         let gen = modeGen
         showingMode = true
-        text.stringValue = name
+        text.attributedStringValue = NSAttributedString(string: name, attributes: [
+            .font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.labelColor])
         text.sizeToFit()
         let tw = ceil(text.frame.width)
         let w = 16 + dotD + 10 + tw + 22
@@ -442,11 +451,81 @@ final class KeyFlash {
         let back = DispatchWorkItem { [weak self] in
             guard let self, gen == self.modeGen else { return }
             self.showingMode = false
-            self.morph(to: self.H, dotX: self.H / 2, dotColor: self.theme.accent, textAlpha: 0)
+            if self.speedShown, let last = self.keyTimes.last, ProcessInfo.processInfo.systemUptime - last < 1.5 {
+                self.drawSpeed(self.lastKpm, morphing: true)      // 아직 치는 중이면 속도로 돌아간다
+            } else {
+                self.speedShown = false
+                self.morph(to: self.H, dotX: self.H / 2, dotColor: self.theme.accent, textAlpha: 0)
+            }
             self.scheduleHide(after: 1.2)
         }
         modeWork = back
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: back)
+    }
+
+    // MARK: 타자 속도
+
+    /// 글자를 치는 키 하나(지우기·방향키·단축키는 빼고). 한글은 자모 하나가 한 타 — 흔히 말하는 '타수'와 같다.
+    /// 1.2초 넘게, 5타 넘게 이어 치면 동그라미가 캡슐로 늘어나 분당 타수를 보여 준다.
+    func countKey() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = keyTimes.last, now - last > 2 { keyTimes.removeAll() }   // 2초 쉬면 새로 잰다
+        keyTimes.append(now)
+        keyTimes.removeAll { now - $0 > 6 }                                      // 최근 6초만
+        guard keyTimes.count >= 5, let first = keyTimes.first, now - first >= 1.2 else { return }
+        lastKpm = Int((Double(keyTimes.count - 1) / (now - first) * 60).rounded())
+
+        // 손을 떼면(마우스를 올려 두어 안 사라질 때도) 동그라미로 돌아간다
+        speedWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.speedShown, !self.showingMode else { return }
+            self.speedShown = false
+            self.morph(to: self.H, dotX: self.H / 2, dotColor: self.theme.accent, textAlpha: 0)
+        }
+        speedWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: w)
+
+        guard !showingMode, !dragging else { return }     // 한/영 표시가 먼저 — 끝나면 속도로 돌아온다
+        if !speedShown { drawSpeed(lastKpm, morphing: true) }
+        else if now - lastSpeedDraw >= 0.25 { drawSpeed(lastKpm, morphing: false) }   // 숫자가 너무 바쁘게 안 바뀌게
+    }
+
+    private func speedString(_ s: String) -> NSAttributedString {
+        let a = NSMutableAttributedString(string: s, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.labelColor])
+        a.append(NSAttributedString(string: " 타/분", attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor]))
+        return a
+    }
+
+    private func drawSpeed(_ kpm: Int, morphing: Bool) {
+        lastSpeedDraw = ProcessInfo.processInfo.systemUptime
+        let digits = String(kpm)
+        // 폭은 자릿수로만 정한다(최소 세 자리) — 숫자가 바뀔 때마다 캡슐이 들썩이지 않게
+        let tw = ceil(speedString(String(repeating: "8", count: max(3, digits.count))).size().width) + 2
+        text.attributedStringValue = speedString(digits)
+        text.sizeToFit()
+        text.frame = NSRect(x: 16 + dotD + 10, y: (H - text.frame.height) / 2, width: tw, height: text.frame.height)
+        let w = 16 + dotD + 10 + tw + 20
+        if morphing || !speedShown || abs(box.frame.width - w) > 0.5 && morphTimer == nil {
+            speedShown = true
+            morph(to: w, dotX: 16 + dotD / 2, dotColor: theme.accent, textAlpha: 1)
+        }
+    }
+
+    /// 다 사라진 뒤에는 다음에 동그라미로 나타나게 바로 되돌려 둔다
+    private func resetToCircle() {
+        morphTimer?.invalidate(); morphTimer = nil
+        speedWork?.cancel()
+        speedShown = false
+        keyTimes.removeAll()
+        box.frame = boxFrame(width: H)
+        text.alphaValue = 0
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        dot.position = CGPoint(x: H / 2, y: H / 2)
+        wash.frame = CGRect(x: 0, y: 0, width: H, height: H)
+        if !showingMode { dot.backgroundColor = theme.accent.cgColor; dot.borderWidth = 0 }
+        CATransaction.commit()
     }
 
     /// 동그라미 ↔ 캡슐. 뷰 프레임 애니메이션(animator)은 연결된 모니터에 따라 중간에 멈출 때가 있어서,
